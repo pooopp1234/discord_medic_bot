@@ -1,0 +1,330 @@
+require('dotenv').config();
+
+const {
+  Client, GatewayIntentBits,
+  ActionRowBuilder, ButtonBuilder, ButtonStyle,
+  ModalBuilder, TextInputBuilder, TextInputStyle,
+  EmbedBuilder, Events, REST, Routes,
+  SlashCommandBuilder, StringSelectMenuBuilder
+} = require('discord.js');
+
+const {
+  TOKEN,
+  CLIENT_ID,
+  GUILD_ID,
+  TARGET_CHANNEL_ID,
+  APPROVER_ROLE_ID,
+  NOTIFY_ROLE_ID
+} = process.env;
+
+const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+
+const commands = [
+  new SlashCommandBuilder()
+    .setName("panel")
+    .setDescription("เปิดแผงยื่นคำขอลา"),
+].map(c => c.toJSON());
+
+const rest = new REST({ version: '10' }).setToken(TOKEN);
+
+async function registerCommands(){
+  if (!CLIENT_ID || !GUILD_ID) return;
+  await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: commands });
+}
+
+const leaveState = new Map();
+
+function thaiDate(date){
+  return date.toLocaleDateString("th-TH", {
+    year: "numeric",
+    month: "long",
+    day: "numeric"
+  });
+}
+
+function countDays(start, end){
+  const diff = end - start;
+  return Math.floor(diff / (1000*60*60*24)) + 1;
+}
+
+client.once(Events.ClientReady, async () => {
+  console.log(`Online: ${client.user.tag}`);
+  await registerCommands();
+});
+
+client.on(Events.InteractionCreate, async interaction => {
+  try {
+
+    if (interaction.isChatInputCommand() && interaction.commandName === "panel") {
+      const embed = new EmbedBuilder()
+        .setColor(0x2b2d31)
+        .setTitle("📄 แบบฟอร์มยื่นคำขอลา")
+        .setDescription("กดปุ่มด้านล่างเพื่อยื่นคำขอลา");
+
+      const btn = new ButtonBuilder()
+        .setCustomId("leave_request")
+        .setLabel("ยื่นคำขอลา")
+        .setStyle(ButtonStyle.Primary);
+
+      return interaction.reply({
+        embeds: [embed],
+        components: [new ActionRowBuilder().addComponents(btn)]
+      });
+    }
+
+    if (interaction.isButton() && interaction.customId === "leave_request") {
+      leaveState.set(interaction.user.id, {});
+
+      const yearMenu = new StringSelectMenuBuilder()
+        .setCustomId("year")
+        .setPlaceholder("เลือกปี")
+        .addOptions(
+          Array.from({length: 5}, (_,i)=> {
+            const y = new Date().getFullYear() + i + 543;
+            return { label: String(y), value: String(y-543) };
+          })
+        );
+
+      return interaction.reply({
+        content: "เลือกปีที่จะกลับมา",
+        components: [new ActionRowBuilder().addComponents(yearMenu)],
+        ephemeral: true
+      });
+    }
+
+    if (interaction.isStringSelectMenu()) {
+      const state = leaveState.get(interaction.user.id) || {};
+      const value = interaction.values[0];
+
+      if (interaction.customId === "year") {
+        state.year = Number(value);
+
+        const monthMenu = new StringSelectMenuBuilder()
+          .setCustomId("month")
+          .setPlaceholder("เลือกเดือน")
+          .addOptions(
+            Array.from({length:12}, (_,i)=>({
+              label: new Date(2000,i).toLocaleString("th-TH",{month:"long"}),
+              value: String(i)
+            }))
+          );
+
+        leaveState.set(interaction.user.id, state);
+
+        return interaction.update({
+          content: "เลือกเดือน",
+          components: [new ActionRowBuilder().addComponents(monthMenu)]
+        });
+      }
+
+      if (interaction.customId === "month") {
+        state.month = Number(value);
+        const days = new Date(state.year, state.month+1, 0).getDate();
+
+        const ranges = [];
+        for (let i = 1; i <= days; i += 25) {
+          const end = Math.min(i + 24, days);
+          ranges.push({ label: `วันที่ ${i} - ${end}`, value: `${i}-${end}` });
+        }
+
+        const rangeMenu = new StringSelectMenuBuilder()
+          .setCustomId("day_range")
+          .setPlaceholder("เลือกช่วงวัน")
+          .addOptions(ranges);
+
+        leaveState.set(interaction.user.id, state);
+
+        return interaction.update({
+          content: "เลือกช่วงวัน",
+          components: [new ActionRowBuilder().addComponents(rangeMenu)]
+        });
+      }
+
+      if (interaction.customId === "day_range") {
+        const state = leaveState.get(interaction.user.id);
+        const [start, end] = interaction.values[0].split("-").map(Number);
+
+        const dayMenu = new StringSelectMenuBuilder()
+          .setCustomId("day")
+          .setPlaceholder("เลือกวัน")
+          .addOptions(
+            Array.from({ length: end - start + 1 }, (_, i) => {
+              const day = start + i;
+              return { label: String(day), value: String(day) };
+            })
+          );
+
+        return interaction.update({
+          content: "เลือกวันจะกลับเข้าเวร",
+          components: [new ActionRowBuilder().addComponents(dayMenu)]
+        });
+      }
+
+      if (interaction.customId === "day") {
+        state.day = Number(value);
+        leaveState.set(interaction.user.id, state);
+
+        const modal = new ModalBuilder()
+          .setCustomId("reason_modal")
+          .setTitle("กรอกเหตุผลการลา");
+
+        modal.addComponents(
+          new ActionRowBuilder().addComponents(
+            new TextInputBuilder()
+              .setCustomId("reason")
+              .setLabel("เหตุผล")
+              .setStyle(TextInputStyle.Paragraph)
+              .setRequired(true)
+          )
+        );
+
+        return interaction.showModal(modal);
+      }
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId === "reason_modal") {
+      const state = leaveState.get(interaction.user.id);
+      const reason = interaction.fields.getTextInputValue("reason");
+
+      const startDate = new Date();
+      const returnDate = new Date(state.year, state.month, state.day);
+
+      const embed = new EmbedBuilder()
+        .setColor(0x2b2d31)
+        .setTitle("📄 คำขอลา")
+        .setDescription(
+`👤 ผู้ยื่น: <@${interaction.user.id}>
+
+📅 วันที่ยื่น: ${thaiDate(startDate)}
+📅 วันที่กลับมา: ${thaiDate(returnDate)}
+📆 จำนวนวันที่ลา: ${countDays(startDate, returnDate)} วัน
+
+📝 เหตุผล:
+${reason}
+
+⏳ สถานะ: รออนุมัติ`
+        )
+        .setTimestamp();
+
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`approve_${interaction.user.id}`).setLabel("อนุมัติ").setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId(`reject_${interaction.user.id}`).setLabel("ปฏิเสธ").setStyle(ButtonStyle.Danger)
+      );
+
+      const channel = await client.channels.fetch(TARGET_CHANNEL_ID);
+      await channel.send({
+        content: NOTIFY_ROLE_ID ? `<@&${NOTIFY_ROLE_ID}>` : undefined,
+        embeds: [embed],
+        components: [row]
+      });
+
+      leaveState.delete(interaction.user.id);
+      return interaction.reply({ content: "ส่งคำขอแล้ว", ephemeral: true });
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith("approve_")) {
+      await interaction.deferReply({ ephemeral: true });
+
+      if (!interaction.member.roles.cache.has(APPROVER_ROLE_ID)) {
+        return interaction.editReply({ content: "❌ ไม่มีสิทธิ์" });
+      }
+
+      const targetUserId = interaction.customId.split("_")[1];
+
+      const embed = EmbedBuilder.from(interaction.message.embeds[0])
+        .setColor(0x00ff99)
+        .setDescription(
+          interaction.message.embeds[0].description.replace(
+            "⏳ สถานะ: รออนุมัติ",
+            `✅ สถานะ: อนุมัติแล้ว\n👮 โดย: <@${interaction.user.id}>`
+          )
+        );
+
+      await interaction.message.edit({ embeds: [embed], components: [] });
+
+      const user = await client.users.fetch(targetUserId);
+      await user.send({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(0x00ff99)
+            .setTitle("✅ คำลาของคุณได้รับการอนุมัติแล้ว")
+            .setDescription("ขอให้พักผ่อนให้เต็มที่นะครับ")
+            .setTimestamp()
+        ]
+      }).catch(()=>{});
+
+      await interaction.editReply({ content: "อนุมัติเรียบร้อย" });
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith("reject_")) {
+
+      if (!interaction.member.roles.cache.has(APPROVER_ROLE_ID)) {
+        return interaction.reply({ content: "❌ ไม่มีสิทธิ์", ephemeral: true });
+      }
+
+      const targetUserId = interaction.customId.split("_")[1];
+
+      const modal = new ModalBuilder()
+        .setCustomId(`reject_reason_${interaction.message.id}_${targetUserId}`)
+        .setTitle("เหตุผลการปฏิเสธ");
+
+      modal.addComponents(
+        new ActionRowBuilder().addComponents(
+          new TextInputBuilder()
+            .setCustomId("reason")
+            .setLabel("เหตุผล")
+            .setStyle(TextInputStyle.Paragraph)
+            .setRequired(true)
+        )
+      );
+
+      return interaction.showModal(modal);
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId.startsWith("reject_reason_")) {
+      await interaction.deferReply({ ephemeral: true });
+
+      const reason = interaction.fields.getTextInputValue("reason");
+      const parts = interaction.customId.split("_");
+      const messageId = parts[2];
+      const targetUserId = parts[3];
+
+      const channel = await client.channels.fetch(TARGET_CHANNEL_ID);
+      const message = await channel.messages.fetch(messageId);
+
+      const embed = EmbedBuilder.from(message.embeds[0])
+        .setColor(0xff0000)
+        .setDescription(
+          message.embeds[0].description.replace(
+            "⏳ สถานะ: รออนุมัติ",
+            `❌ สถานะ: ปฏิเสธ\n👮 โดย: <@${interaction.user.id}>\n📌 เหตุผล: ${reason}`
+          )
+        );
+
+      await message.edit({ embeds: [embed], components: [] });
+
+      const user = await client.users.fetch(targetUserId);
+      await user.send({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(0xff0000)
+            .setTitle("❌ คำลาของคุณถูกปฏิเสธ")
+            .addFields({ name: "เหตุผล", value: reason })
+            .setTimestamp()
+        ]
+      }).catch(()=>{});
+
+      await interaction.editReply({ content: "ปฏิเสธเรียบร้อย" });
+    }
+
+  } catch (err) {
+    console.error(err);
+    if (interaction.deferred || interaction.replied) {
+      interaction.editReply({ content: "เกิดข้อผิดพลาด" });
+    } else {
+      interaction.reply({ content: "เกิดข้อผิดพลาด", ephemeral: true });
+    }
+  }
+});
+
+client.login(TOKEN);
